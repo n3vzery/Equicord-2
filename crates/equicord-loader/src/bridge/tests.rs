@@ -5184,6 +5184,94 @@ fn outbound_gateway_intercept_rewrites_drops_and_observes_frames() {
 }
 
 #[test]
+fn voice_double_click_rolls_back_the_waiting_state_after_a_single_click() {
+    let mut rig = Rig::new();
+    crate::api::state::reset();
+    let _ = crate::api::gateway::drain_queued_sends();
+    crate::api::state::ingest(
+        "READY",
+        &json!({
+            "user": { "id": "100", "username": "me" },
+            "guilds": [{
+                "id": "g1",
+                "name": "Lab",
+                "channels": [
+                    { "id": "vc1", "guild_id": "g1", "name": "one", "type": 2 },
+                    { "id": "vc2", "guild_id": "g1", "name": "two", "type": 2 }
+                ],
+                "voice_states": []
+            }]
+        })
+        .to_string(),
+    );
+    rig.builtin("VoiceChatDoubleClick");
+    rig.pump();
+
+    let join = |channel: &str| {
+        json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": {
+            "guild_id": "g1", "channel_id": channel, "self_mute": true, "self_deaf": false
+        } })
+        .to_string()
+    };
+    let key = "equicord:out:VOICE_STATE_UPDATE";
+
+    // First click is dropped and nothing is sent yet, the window is still open.
+    assert!(matches!(rig.before(key, &join("vc1")), Some(Verdict::Drop)));
+    assert!(crate::api::gateway::drain_queued_sends().is_empty());
+
+    // Second click inside the window joins and cancels the rollback.
+    assert!(!matches!(rig.before(key, &join("vc1")), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    assert!(crate::api::gateway::drain_queued_sends().is_empty());
+
+    // A single click with no second click restates not-in-voice once the
+    // window closes, so Phoenix can leave its waiting state.
+    assert!(matches!(rig.before(key, &join("vc1")), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert_eq!(sent.len(), 1);
+    let wire: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(wire["op"], 4);
+    assert_eq!(wire["d"]["guild_id"], "g1");
+    assert_eq!(wire["d"]["channel_id"], Value::Null);
+    assert_eq!(wire["d"]["self_mute"], true);
+    assert_eq!(wire["d"]["self_deaf"], false);
+
+    // The rollback frame itself passes screening without side effects.
+    let rollback = json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": {
+        "guild_id": "g1", "channel_id": null, "self_mute": true, "self_deaf": false
+    } })
+    .to_string();
+    assert!(!matches!(rig.before(key, &rollback), Some(Verdict::Drop)));
+    assert!(crate::api::gateway::drain_queued_sends().is_empty());
+
+    // DM calls and leaving are never dropped and queue nothing.
+    let dm = json!({ "op": 4, "name": "VOICE_STATE_UPDATE", "d": {
+        "guild_id": null, "channel_id": "dm1", "self_mute": false, "self_deaf": false
+    } })
+    .to_string();
+    assert!(!matches!(rig.before(key, &dm), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    assert!(crate::api::gateway::drain_queued_sends().is_empty());
+
+    // Switching channels: a single click on vc2 while in vc1 rolls back to
+    // vc1, never to a leave that would disconnect the current call.
+    let in_vc1 = json!({ "user_id": "100", "guild_id": "g1", "channel_id": "vc1" }).to_string();
+    crate::api::state::ingest("VOICE_STATE_UPDATE", &in_vc1);
+    rig.after("VOICE_STATE_UPDATE", &in_vc1);
+    assert!(matches!(rig.before(key, &join("vc2")), Some(Verdict::Drop)));
+    rig.engine.fire_all_timers();
+    let sent = crate::api::gateway::drain_queued_sends();
+    assert_eq!(sent.len(), 1);
+    let wire: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(wire["op"], 4);
+    assert_eq!(wire["d"]["guild_id"], "g1");
+    assert_eq!(wire["d"]["channel_id"], "vc1");
+
+    crate::api::state::reset();
+}
+
+#[test]
 fn message_updater_keeps_unpatched_fields_and_only_publishes_a_real_patch() {
     let mut rig = Rig::new();
     crate::api::state::reset();
